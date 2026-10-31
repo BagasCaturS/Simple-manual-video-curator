@@ -1,3 +1,4 @@
+import html
 import re
 import sys
 from datetime import datetime
@@ -10,6 +11,7 @@ from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -29,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 import curator
+import photos
 import state
 
 BACKGROUND = Path(__file__).resolve().parent / "assets" / "background.jpg"
@@ -39,6 +43,7 @@ BUCKET_COLORS = (
 )
 
 HINT = "A/D prev/next · Q/E ±5s · Space play · 1-9/W/S bucket · Ctrl+Z undo · F finish · Ctrl+↑/↓ vol · ? keys"
+PHOTO_HINT = "A/D prev/next · 1-9/W/S bucket · Ctrl+Z undo · F finish · ? keys"
 
 STYLE = """
 QWidget { font-family:"Segoe UI"; }
@@ -70,6 +75,14 @@ QLabel#footerNote {
 QLabel#timeLabel { color:#93a1b8; font-family:"Consolas"; font-size:12px; }
 QLabel#details { color:#7e8ba3; font-size:11px; }
 QCheckBox { color:#c7d0e0; font-size:11px; }
+QComboBox {
+    background:#192232; border:1px solid #2a3650; border-radius:9px;
+    padding:5px 10px; color:#dce4f2; font-size:11px; font-weight:600;
+}
+QComboBox::drop-down { border:0; width:18px; }
+QComboBox QAbstractItemView {
+    background:#141b29; color:#dce4f2; selection-background-color:#6366f1;
+}
 
 QFrame#headerBar, QFrame#decisionBar {
     background:#101827; border:1px solid #1e2a3f; border-radius:14px;
@@ -202,6 +215,7 @@ class BackgroundWidget(QWidget):
 class ElidedLabel(QLabel):
     def __init__(self, text="", parent=None):
         super().__init__(parent)
+        self.setTextFormat(Qt.PlainText)
         self._full_text = text
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._refresh()
@@ -226,6 +240,7 @@ class VidCurator(QMainWindow):
         self.resize(1180, 800)
         self.setMinimumSize(920, 620)
 
+        self.setAcceptDrops(True)
         self.folder = None
         self.files = []
         self.marks = {}
@@ -234,8 +249,13 @@ class VidCurator(QMainWindow):
         self.buckets = [dict(b) for b in state.DEFAULT_BUCKETS]
         self.ignored = []
         self.recursive = False
+        self.mode = None
         self.undo_stack = []
         self._state_warned = False
+        self._videos = []
+        self._photos = []
+        self._photo_image = None
+        self._photo_size = None
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -243,6 +263,15 @@ class VidCurator(QMainWindow):
         self.audio.setVolume(0.8)
         self.video = QVideoWidget()
         self.player.setVideoOutput(self.video)
+        self.photo = QLabel()
+        self.photo.setTextFormat(Qt.PlainText)
+        self.photo.setAlignment(Qt.AlignCenter)
+        self.photo.setWordWrap(True)
+        self.photo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.photo.setStyleSheet("background:#04070b; color:#7e8ba3; font-size:13px;")
+        self.stage = QStackedWidget()
+        self.stage.addWidget(self.video)
+        self.stage.addWidget(self.photo)
 
         self.open_btn = QPushButton("Open Folder")
         self.folder_label = ElidedLabel("No folder selected")
@@ -261,25 +290,30 @@ class VidCurator(QMainWindow):
         self.volume_label = QLabel("Vol")
         self.volume = QSlider(Qt.Horizontal)
         self.badge = QLabel("")
+        self.badge.setTextFormat(Qt.PlainText)
         self.finish_btn = QPushButton("Finish")
         self.recursive_cb = QCheckBox("Subfolders")
         self.buckets_btn = QPushButton("Buckets")
         self.export_btn = QPushButton("Export")
         self.hint_label = QLabel(HINT)
+        self.mode_label = QLabel("REVIEW")
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Videos", "Photos", "Both"])
         self.brand_mark = QLabel("VC")
         self.brand_title = QLabel("VidCurator")
-        self.brand_sub = QLabel("Video review")
+        self.brand_sub = QLabel("Video & photo review")
         self.eyebrow = QLabel("NOW REVIEWING")
         self.decision_note = QLabel("Accepted \u2192 accepted/   \u00b7   Declined \u2192 declined/")
+        self.decision_note.setTextFormat(Qt.PlainText)
         self.footer_note = QLabel("LOCAL ONLY")
         self.warning_bar = QFrame()
         self.warning_title = QLabel("NO FOLDER SELECTED")
-        self.warning_text = QLabel("Choose a folder to start reviewing videos.")
+        self.warning_text = QLabel("Choose or drop a folder to start reviewing videos and photos.")
 
         for b in (
             self.open_btn, self.help_btn, self.prev_btn, self.back_btn, self.play_btn,
             self.fwd_btn, self.next_btn, self.finish_btn, self.buckets_btn, self.export_btn,
-            self.recursive_cb,
+            self.recursive_cb, self.mode_combo,
         ):
             b.setFocusPolicy(Qt.NoFocus)
         self.slider.setFocusPolicy(Qt.NoFocus)
@@ -300,6 +334,7 @@ class VidCurator(QMainWindow):
         self.brand_title.setObjectName("brandTitle")
         self.brand_sub.setObjectName("brandSub")
         self.eyebrow.setObjectName("eyebrow")
+        self.mode_label.setObjectName("eyebrow")
         self.decision_note.setObjectName("decisionNote")
         self.footer_note.setObjectName("footerNote")
         self.warning_bar.setObjectName("warningBar")
@@ -313,19 +348,22 @@ class VidCurator(QMainWindow):
         self.volume.setToolTip("Volume (Ctrl+Up / Ctrl+Down)")
         self.volume.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
 
-        self.open_btn.setToolTip("Choose a folder of videos")
+        self.open_btn.setToolTip("Choose a folder of videos or photos (or drop one here)")
         self.help_btn.setToolTip("Keyboard shortcuts (?)")
-        self.prev_btn.setToolTip("Previous video (A)")
+        self.prev_btn.setToolTip("Previous item (A)")
         self.back_btn.setToolTip("Back 5 seconds (Q)")
         self.play_btn.setToolTip("Play / pause (Space)")
         self.fwd_btn.setToolTip("Forward 5 seconds (E)")
-        self.next_btn.setToolTip("Next video (D)")
+        self.next_btn.setToolTip("Next item (D)")
         self.recursive_cb.setToolTip("Also scan subfolders")
+        self.mode_combo.setToolTip("Choose videos, photos, or both")
         self.buckets_btn.setToolTip("Edit bucket names and folders")
         self.export_btn.setToolTip("Export decisions as CSV")
         self.buckets_btn.setEnabled(False)
         self.recursive_cb.setEnabled(False)
         self.export_btn.setEnabled(False)
+        self.mode_label.setVisible(False)
+        self.mode_combo.setVisible(False)
         self.finish_btn.setToolTip("Move marked files now (F)")
         self.finish_btn.setEnabled(False)
 
@@ -368,13 +406,15 @@ class VidCurator(QMainWindow):
         stage_header = QHBoxLayout()
         stage_header.setSpacing(16)
         stage_header.addLayout(title_col, 1)
+        stage_header.addWidget(self.mode_label)
+        stage_header.addWidget(self.mode_combo)
         stage_header.addWidget(self.badge, 0, Qt.AlignVCenter)
 
         video_card = QFrame()
         video_card.setObjectName("videoCard")
         video_layout = QVBoxLayout(video_card)
         video_layout.setContentsMargins(1, 1, 1, 1)
-        video_layout.addWidget(self.video)
+        video_layout.addWidget(self.stage)
 
         seek = QHBoxLayout()
         seek.setSpacing(14)
@@ -447,6 +487,7 @@ class VidCurator(QMainWindow):
         self.buckets_btn.clicked.connect(self.edit_buckets)
         self.export_btn.clicked.connect(self.export_csv)
         self.recursive_cb.toggled.connect(self.toggle_recursive)
+        self.mode_combo.currentIndexChanged.connect(self._change_mode)
 
         self.slider.sliderPressed.connect(self._drag_start)
         self.slider.sliderReleased.connect(self._drag_end)
@@ -481,13 +522,31 @@ class VidCurator(QMainWindow):
         self._update_counts()
 
     def open_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select video folder")
+        folder = QFileDialog.getExistingDirectory(self, "Select folder")
         if not folder:
             return
+        self.open_path(Path(folder))
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).is_dir():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).is_dir():
+            event.acceptProposedAction()
+            self.open_path(Path(urls[0].toLocalFile()))
+        else:
+            event.ignore()
+
+    def open_path(self, folder):
         folder = Path(folder)
         data = state.load(folder)
         try:
-            files = curator.scan(
+            videos, photos = curator.scan_media(
                 folder,
                 data["recursive"],
                 [b["folder"] for b in data["buckets"]] + data["ignored"],
@@ -495,9 +554,21 @@ class VidCurator(QMainWindow):
         except OSError as e:
             QMessageBox.critical(self, "Folder error", f"Could not read the folder:\n{e}")
             return
-        if not files:
-            QMessageBox.information(self, "No videos", "No video files found in this folder.")
+        if not videos and not photos:
+            QMessageBox.information(
+                self, "No media", "No videos or photos found in this folder."
+            )
             return
+        mode = data["mode"] if self._mode_has(data["mode"], videos, photos) else None
+        save_mode = False
+        if mode is None:
+            if videos and photos:
+                mode = self._prompt_mode(len(videos), len(photos))
+                if mode is None:
+                    return
+                save_mode = True
+            else:
+                mode = "videos" if videos else "photos"
         self.folder = folder
         self.buckets = data["buckets"]
         self.ignored = data["ignored"]
@@ -507,19 +578,87 @@ class VidCurator(QMainWindow):
         self.recursive_cb.blockSignals(False)
         self._state_warned = False
         self.marks = {folder / rel: bid for rel, bid in data["marks"].items()}
-        self.files = files
+        self.mode = mode
+        self._videos, self._photos = videos, photos
+        self.files = self._files_for_mode()
         self.index = self._first_unmarked()
         self.undo_stack = []
         self._build_bucket_buttons()
         self.warning_bar.setVisible(False)
-        self.folder_label.setText(f"{folder.name} ({len(files)} videos)")
+        self.folder_label.setText(self._status_text())
         self.folder_label.setToolTip(str(folder))
         self.finish_btn.setEnabled(True)
         self.buckets_btn.setEnabled(True)
         self.recursive_cb.setEnabled(True)
         self.export_btn.setEnabled(True)
+        self._apply_mode()
         self._update_counts()
         self.load()
+        if save_mode:
+            self._save_state()
+
+    def _status_text(self):
+        noun = {"videos": "videos", "photos": "photos", "both": "files"}[self.mode]
+        return f"{self.folder.name} ({len(self.files)} {noun})"
+
+    def _mode_has(self, mode, videos, photos):
+        return bool(
+            (mode == "videos" and videos)
+            or (mode == "photos" and photos)
+            or (mode == "both" and (videos or photos))
+        )
+
+    def _files_for_mode(self):
+        if self.mode == "videos":
+            return list(self._videos)
+        if self.mode == "photos":
+            return list(self._photos)
+        return sorted(self._videos + self._photos)
+
+    def _sync_mode_combo(self):
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentIndex(("videos", "photos", "both").index(self.mode))
+        self.mode_combo.blockSignals(False)
+
+    def _apply_mode(self):
+        self.mode_label.setVisible(True)
+        self.mode_combo.setVisible(True)
+        self._sync_mode_combo()
+
+    def _prompt_mode(self, videos, photos):
+        box = QMessageBox(self)
+        box.setWindowTitle("Mixed folder")
+        box.setIcon(QMessageBox.Question)
+        box.setText(
+            f"This folder has {videos} videos and {photos} photos.\n"
+            "What do you want to review?"
+        )
+        choices = {
+            box.addButton(f"Videos ({videos})", QMessageBox.AcceptRole): "videos",
+            box.addButton(f"Photos ({photos})", QMessageBox.AcceptRole): "photos",
+            box.addButton(f"Both ({videos + photos})", QMessageBox.AcceptRole): "both",
+        }
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        return choices.get(box.clickedButton())
+
+    def _change_mode(self, _index):
+        mode = ("videos", "photos", "both")[self.mode_combo.currentIndex()]
+        if mode == self.mode or self.folder is None:
+            return
+        if not self._mode_has(mode, self._videos, self._photos):
+            noun = {"videos": "videos", "photos": "photos"}.get(mode, "media")
+            QMessageBox.information(self, "No media", f"No {noun} in this folder.")
+            self._sync_mode_combo()
+            return
+        self.mode = mode
+        self.undo_stack = []
+        self._save_state()
+        self._apply_mode()
+        try:
+            self._rescan()
+        except OSError as e:
+            QMessageBox.critical(self, "Folder error", f"Could not read the folder:\n{e}")
 
     def _exclude_dirs(self):
         return sorted({b["folder"] for b in self.buckets} | set(self.ignored))
@@ -539,6 +678,7 @@ class VidCurator(QMainWindow):
                     "marks": marks,
                     "ignored": self.ignored,
                     "recursive": self.recursive,
+                    "mode": self.mode,
                 },
             )
         except OSError as e:
@@ -553,12 +693,17 @@ class VidCurator(QMainWindow):
         if self.folder is None:
             return
         current = self.files[self.index] if 0 <= self.index < len(self.files) else None
-        files = curator.scan(self.folder, self.recursive, self._exclude_dirs())
-        self.files = files
-        self.index = files.index(current) if current in files else self._first_unmarked()
-        self.folder_label.setText(f"{self.folder.name} ({len(files)} videos)")
-        self.finish_btn.setEnabled(bool(files))
-        self.export_btn.setEnabled(bool(files))
+        self._videos, self._photos = curator.scan_media(
+            self.folder, self.recursive, self._exclude_dirs()
+        )
+        self.files = self._files_for_mode()
+        self.index = (
+            self.files.index(current) if current in self.files else self._first_unmarked()
+        )
+        self.folder_label.setText(self._status_text())
+        self.finish_btn.setEnabled(bool(self.files))
+        self.export_btn.setEnabled(bool(self.files))
+        self._apply_mode()
         self._update_counts()
         self.load(autoplay=False)
 
@@ -573,36 +718,102 @@ class VidCurator(QMainWindow):
     def load(self, autoplay=True):
         if not self.files:
             self.counter.setText("0 / 0")
-            self.file_label.setText("")
+            self.file_label.setText(
+                "Nothing to review here. Open another folder or switch mode."
+                if self.folder else ""
+            )
             self.details_label.setText("")
             self.badge.setText("")
+            self.player.stop()
             self.player.setSource(QUrl())
+            self._photo_image = None
+            self._photo_size = None
+            self.photo.clear()
             return
         self.index = max(0, min(self.index, len(self.files) - 1))
         path = self.files[self.index]
-        self.player.setSource(QUrl.fromLocalFile(str(path)))
-        self.player.setPosition(0)
-        if autoplay:
-            self.player.play()
-        else:
-            self.player.pause()
-        self.slider.setValue(0)
-        self.time_label.setText("00:00 / 00:00")
-        self.slider.setEnabled(False)
+        is_video = curator.kind(path) == "video"
+        self.hint_label.setText(HINT if is_video else PHOTO_HINT)
         self.counter.setText(f"{self.index + 1} / {len(self.files)}")
         self.file_label.setText(path.name)
         self.file_label.setToolTip(str(path))
+        if is_video:
+            self.stage.setCurrentWidget(self.video)
+            self.player.setSource(QUrl.fromLocalFile(str(path)))
+            self.player.setPosition(0)
+            if autoplay:
+                self.player.play()
+            else:
+                self.player.pause()
+            self.slider.setValue(0)
+            self.time_label.setText("00:00 / 00:00")
+            self.slider.setEnabled(False)
+            self._photo_image = None
+            self._photo_size = None
+            self.photo.clear()
+            self._set_video_controls(True)
+        else:
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self.stage.setCurrentWidget(self.photo)
+            self._show_photo(path)
+            self.slider.setValue(0)
+            self.slider.setEnabled(False)
+            self.time_label.setText("Photo")
+            self._set_video_controls(False)
         self._update_badge()
         self._update_details()
+
+    def _is_photo(self):
+        return bool(self.files) and curator.kind(self.files[self.index]) == "photo"
+
+    def _set_video_controls(self, enabled):
+        for widget in (self.back_btn, self.fwd_btn, self.play_btn, self.volume):
+            widget.setEnabled(enabled)
+
+    def _show_photo(self, path):
+        try:
+            image, size = photos.load(path)
+        except Exception as e:
+            self._photo_image = None
+            self._photo_size = None
+            self.photo.setPixmap(QPixmap())
+            self.photo.setText(f"Cannot open {path.name}\n{e}")
+            return
+        self._photo_image = image
+        self._photo_size = size
+        self._refresh_photo()
+
+    def _refresh_photo(self):
+        if self._photo_image is None:
+            return
+        size = self.photo.size()
+        if size.isEmpty():
+            return
+        self.photo.setText("")
+        self.photo.setPixmap(
+            QPixmap.fromImage(
+                self._photo_image.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            )
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "_photo_image", None) is not None:
+            self._refresh_photo()
 
     def _update_details(self):
         if not self.files:
             self.details_label.setText("")
             return
-        resolution = self.player.metaData().value(QMediaMetaData.Key.Resolution)
-        self.details_label.setText(
-            details_text(self.files[self.index], self.player.duration(), resolution)
-        )
+        path = self.files[self.index]
+        if curator.kind(path) == "video":
+            resolution = self.player.metaData().value(QMediaMetaData.Key.Resolution)
+            self.details_label.setText(
+                details_text(path, self.player.duration(), resolution)
+            )
+        else:
+            self.details_label.setText(details_text(path, 0, self._photo_size))
 
     def _update_badge(self):
         mark = self.marks.get(self.files[self.index]) if self.files else None
@@ -628,10 +839,12 @@ class VidCurator(QMainWindow):
         parts = [f"Remaining <b>{remaining}</b>"]
         for i, bucket in enumerate(self.buckets):
             color = BUCKET_COLORS[i % len(BUCKET_COLORS)]
+            label = html.escape(bucket["label"])
             parts.append(
-                f"<span style='color:{color}'>{bucket['label']} "
+                f"<span style='color:{color}'>{label} "
                 f"<b>{counts[bucket['id']]}</b></span>"
             )
+        self.counts.setTextFormat(Qt.RichText)
         self.counts.setText(" &nbsp; ".join(parts))
 
     def mark(self, index):
@@ -647,7 +860,7 @@ class VidCurator(QMainWindow):
             self.load()
         else:
             self._update_badge()
-            self.file_label.setText("Last video marked. Press F to finish.")
+            self.file_label.setText("Last item marked. Press F to finish.")
 
     def undo(self):
         if not self.undo_stack:
@@ -677,6 +890,8 @@ class VidCurator(QMainWindow):
         self.player.setPosition(max(0, min(self.player.position() + delta, duration)))
 
     def toggle_play(self):
+        if self._is_photo():
+            return
         if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
             return
@@ -692,11 +907,15 @@ class VidCurator(QMainWindow):
         self.player.setPosition(self.slider.value())
 
     def _on_position(self, ms):
+        if self._is_photo():
+            return
         if not self.dragging:
             self.slider.setValue(ms)
         self.time_label.setText(f"{fmt(ms)} / {fmt(self.player.duration())}")
 
     def _on_duration(self, ms):
+        if self._is_photo():
+            return
         self.slider.setRange(0, max(0, ms))
         self.slider.setEnabled(ms > 0)
         self.time_label.setText(f"{fmt(self.player.position())} / {fmt(ms)}")
@@ -706,11 +925,14 @@ class VidCurator(QMainWindow):
         self.play_btn.setText("Pause" if playback == QMediaPlayer.PlayingState else "Play")
 
     def _on_error(self, error, message):
-        name = self.files[self.index].name if self.files else "video"
-        self.file_label.setText(f"Cannot play {name}: {message}")
+        if not self.files or self._is_photo():
+            return
+        self.file_label.setText(f"Cannot play {self.files[self.index].name}: {message}")
 
     def show_help(self):
-        QMessageBox.information(self, "Keyboard shortcuts", HINT.replace(" · ", "\n"))
+        QMessageBox.information(
+            self, "Keyboard shortcuts", self.hint_label.text().replace(" · ", "\n")
+        )
 
     def _dest_dir(self, path, bucket):
         return self.folder / bucket["folder"] / Path(path).relative_to(self.folder).parent
@@ -750,7 +972,7 @@ class VidCurator(QMainWindow):
             if (bid := self.marks.get(p)) in by_id
         ]
         if not jobs:
-            QMessageBox.information(self, "Nothing marked", "Mark at least one video first.")
+            QMessageBox.information(self, "Nothing marked", "Mark at least one item first.")
             return
         plans = curator.plan_moves(jobs)
         if not self._confirm_finish(plans, len(self.files) - len(jobs)):
@@ -783,9 +1005,6 @@ class VidCurator(QMainWindow):
             if len(errors) > 10:
                 summary += f"\n... and {len(errors) - 10} more"
         QMessageBox.information(self, "Finished", summary)
-        if not self.files:
-            self.folder_label.setText(f"{self.folder.name} (0 videos left)")
-            self.file_label.setText("Folder is empty. Open another folder.")
 
     def _build_bucket_buttons(self):
         while self.decision_actions.count():

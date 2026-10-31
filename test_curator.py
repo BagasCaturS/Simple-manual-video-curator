@@ -26,6 +26,23 @@ class CuratorTest(unittest.TestCase):
         self.touch("sub", "nested.mp4")
         self.assertEqual(curator.scan(self.root), [a, b])
 
+    def test_scan_media_splits_photos_and_videos(self):
+        video = self.touch("a.mp4")
+        photo = self.touch("p.JPG")
+        self.touch("notes.txt")
+        self.assertEqual(curator.scan(self.root, exts=curator.PHOTO_EXTS), [photo])
+        self.assertEqual(curator.scan_media(self.root), ([video], [photo]))
+        self.assertEqual(curator.kind(video), "video")
+        self.assertEqual(curator.kind(photo), "photo")
+
+    def test_scan_media_includes_raw_photos(self):
+        raw = self.touch("a.CR2")
+        dng = self.touch("b.DNG")
+        video = self.touch("v.mp4")
+        self.assertEqual(curator.scan(self.root, exts=curator.PHOTO_EXTS), [raw, dng])
+        self.assertEqual(curator.scan_media(self.root), ([video], [raw, dng]))
+        self.assertEqual(curator.kind(raw), "photo")
+
     def test_scan_recursive_skips_excluded_dirs(self):
         a = self.touch("a.mp4")
         nested = self.touch("sub", "b.mp4")
