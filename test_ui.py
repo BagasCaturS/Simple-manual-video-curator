@@ -6,8 +6,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
-from PySide6.QtGui import QDropEvent, QImage, QShortcut
+from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDropEvent, QFocusEvent, QImage, QShortcut
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import main
@@ -213,6 +214,142 @@ class UITest(unittest.TestCase):
         self.assertEqual(self.w.mode, "both")
         self.assertEqual(self.w.files, sorted(self.w._videos + [photo]))
         self.assertEqual(state.load(self.root)["mode"], "both")
+
+    def test_notes_are_saved_per_item(self):
+        first = self.image("a.png")
+        second = self.image("b.png")
+        state.save_note(first, "first note")
+        self.w.mode = "photos"
+        self.w._photos = [first, second]
+        self.w.files = [first, second]
+        self.w.notes = {first: "first note"}
+        main.VidCurator.load(self.w)
+        self.assertEqual(self.w.note_edit.toPlainText(), "first note")
+
+        self.w.note_edit.setPlainText("changed")
+        self.w._flush_note()
+        self.assertEqual(state.load_note(first), "changed")
+
+        self.w.index = 1
+        main.VidCurator.load(self.w, autoplay=False)
+        self.assertEqual(self.w.note_edit.toPlainText(), "")
+        self.w.note_edit.setPlainText("second note")
+        self.w._flush_note()
+
+        self.w.index = 0
+        main.VidCurator.load(self.w, autoplay=False)
+        self.assertEqual(self.w.note_edit.toPlainText(), "changed")
+        self.assertEqual(state.load_note(second), "second note")
+
+    def test_edit_mode_moves_preview_and_controls(self):
+        self.w.edit_btn.setEnabled(True)
+        with patch.object(self.w, "showMaximized"), patch.object(self.w, "showNormal"):
+            self.w.edit_btn.setChecked(True)
+            self.assertEqual(self.w.body_splitter.orientation(), Qt.Horizontal)
+            self.assertIs(self.w.stage_header_widget.parentWidget(), self.w.controls_panel)
+            self.assertGreater(
+                self.w.preview_panel.maximumWidth(),
+                self.w.preview_panel.minimumWidth(),
+            )
+
+            self.w.edit_btn.setChecked(False)
+        self.assertEqual(self.w.body_splitter.orientation(), Qt.Vertical)
+        self.assertIs(self.w.stage_header_widget.parentWidget(), self.w.preview_panel)
+
+    def test_edit_preview_is_resizable_and_controls_adapt(self):
+        self.w.resize(1400, 900)
+        self.w.show()
+        self.addCleanup(self.w.hide)
+        app.processEvents()
+        self.w.edit_btn.setEnabled(True)
+        with patch.object(self.w, "showMaximized"), patch.object(self.w, "showNormal"):
+            self.w.edit_btn.setChecked(True)
+            app.processEvents()
+            sizes = self.w.body_splitter.sizes()
+            total = sum(sizes)
+            self.assertGreater(sizes[0], 0)
+            self.assertGreater(sizes[1], 0)
+            self.assertAlmostEqual(sizes[0] / total, 0.25, delta=0.1)
+
+            self.w.body_splitter.setSizes([500, max(1, total - 500)])
+            app.processEvents()
+            self.assertEqual(self.w.body_splitter.sizes()[0], 500)
+            controls_before = self.w.controls_panel.width()
+            self.w.resize(1600, 900)
+            app.processEvents()
+            self.assertGreater(self.w.controls_panel.width(), controls_before)
+
+            self.w.edit_btn.setChecked(False)
+
+    def test_edit_mode_restores_geometry(self):
+        self.w.edit_btn.setEnabled(True)
+        geometry = self.w.geometry()
+        with patch.object(self.w, "isMaximized", return_value=False), patch.object(
+            self.w, "showMaximized"
+        ), patch.object(self.w, "showNormal"), patch.object(
+            self.w, "setGeometry"
+        ) as set_geometry:
+            self.w.edit_btn.setChecked(True)
+            self.w.edit_btn.setChecked(False)
+        set_geometry.assert_called_once_with(geometry)
+
+    def test_edit_mode_turns_off_when_queue_is_empty(self):
+        self.w.edit_btn.setEnabled(True)
+        with patch.object(self.w, "showMaximized"), patch.object(self.w, "showNormal"):
+            self.w.edit_btn.setChecked(True)
+            self.w.files = []
+            main.VidCurator.load(self.w)
+        self.assertFalse(self.w.edit_btn.isChecked())
+        self.assertFalse(self.w.edit_btn.isEnabled())
+        self.assertEqual(self.w.body_splitter.orientation(), Qt.Vertical)
+
+    def test_note_typing_does_not_mark(self):
+        photo = self.image("p.png")
+        self.w.mode = "photos"
+        self.w._photos = [photo]
+        self.w.files = [photo]
+        main.VidCurator.load(self.w)
+        self.w.show()
+        self.addCleanup(self.w.hide)
+        app.processEvents()
+        self.w.note_edit.setFocus()
+        app.processEvents()
+        QTest.keyClick(self.w.note_edit, Qt.Key_W)
+        app.processEvents()
+        self.assertEqual(self.w.marks, {})
+        self.assertIn("w", self.w.note_edit.toPlainText())
+
+    def test_note_focus_out_saves(self):
+        photo = self.image("p.png")
+        self.w._note_path = photo
+        self.w.note_edit.setPlainText("saved on blur")
+        self.w.eventFilter(self.w.note_edit, QFocusEvent(QEvent.FocusOut))
+        self.assertEqual(state.load_note(photo), "saved on blur")
+
+    def test_finish_moves_note_with_photo(self):
+        photo = self.image("p.png")
+        state.save_note(photo, "keep me")
+        self.w.mode = "photos"
+        self.w.files = [photo]
+        self.w.notes = {photo: "keep me"}
+        self.w.marks = {photo: "accepted"}
+        self.w.finish()
+        target = self.root / "accepted" / "p.png"
+        self.assertEqual(state.load_note(target), "keep me")
+        self.assertFalse(state.note_path(photo).exists())
+
+    def test_failed_finish_keeps_note(self):
+        photo = self.image("p.png")
+        state.save_note(photo, "keep me")
+        self.w.mode = "photos"
+        self.w.files = [photo]
+        self.w.notes = {photo: "keep me"}
+        self.w.marks = {photo: "accepted"}
+        with patch("main.wait"), patch.object(
+            self.w, "_move_jobs", return_value=([], [(photo, "accepted", "locked")])
+        ):
+            self.w.finish()
+        self.assertEqual(state.load_note(photo), "keep me")
 
     def test_unreadable_photo_shows_error(self):
         bad = self.touch("bad.jpg")

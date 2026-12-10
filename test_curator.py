@@ -1,3 +1,4 @@
+import csv
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +73,17 @@ class CuratorTest(unittest.TestCase):
         self.assertEqual(curator.unique_target(self.root, "clip.mp4").name, "clip (2).mp4")
         self.touch("film.final.mp4")
         self.assertEqual(curator.unique_target(self.root, "film.final.mp4").name, "film.final (1).mp4")
+
+    def test_export_csv_includes_note(self):
+        target = self.root / "out.csv"
+        curator.export_csv(
+            target,
+            [("a.mp4", "Keep", "accepted/a.mp4", "2026-01-01", "line one\nline two")],
+        )
+        with target.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0], ["path", "bucket", "destination", "modified", "note"])
+        self.assertEqual(rows[1][-1], "line one\nline two")
 
     def test_move_planned_reports_missing(self):
         good = self.touch("good.mp4")

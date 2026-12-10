@@ -4,7 +4,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QEventLoop, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -21,9 +21,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -42,8 +44,8 @@ BUCKET_COLORS = (
     "#f472b6", "#34d399", "#fb923c", "#94a3b8",
 )
 
-HINT = "A/D prev/next · Q/E ±5s · Space play · 1-9/W/S bucket · Ctrl+Z undo · F finish · Ctrl+↑/↓ vol · ? keys"
-PHOTO_HINT = "A/D prev/next · 1-9/W/S bucket · Ctrl+Z undo · F finish · ? keys"
+HINT = "A/D prev/next · Q/E ±5s · Space play · 1-9/W/S bucket · N note · Ctrl+Z undo · F finish · Ctrl+↑/↓ vol · ? keys"
+PHOTO_HINT = "A/D prev/next · 1-9/W/S bucket · N note · Ctrl+Z undo · F finish · ? keys"
 
 STYLE = """
 QWidget { font-family:"Segoe UI"; }
@@ -99,6 +101,16 @@ QFrame#warningBar {
 }
 QLabel#warningTitle { color:#f0c45c; font-size:10px; font-weight:800; }
 QLabel#warningText { color:#d9c9a3; font-size:12px; }
+QFrame#noteBar {
+    background:#0f1624; border:1px solid #1c283c; border-radius:10px;
+}
+QLabel#noteLabel { color:#7e8ba3; font-size:10px; font-weight:800; padding-top:3px; }
+QPlainTextEdit#noteEdit {
+    background:transparent; border:none; color:#dce4f2; font-size:12px;
+    selection-background-color:#6366f1;
+}
+QSplitter::handle { background:#1c283c; }
+QSplitter::handle:hover { background:#6366f1; }
 
 QPushButton {
     background:#192232; border:1px solid #2a3650; border-radius:9px;
@@ -132,6 +144,10 @@ QPushButton#playBtn {
 }
 QPushButton#playBtn:hover { background:#ffffff; border-color:#ffffff; }
 QPushButton#playBtn:pressed { background:#cbd5e5; border-color:#cbd5e5; }
+QPushButton#editBtn:checked {
+    background:#6366f1; border-color:#8b8df8; color:#ffffff;
+}
+QPushButton#editBtn:checked:hover { background:#7679f5; border-color:#a5a8ff; }
 
 QSlider::groove:horizontal { height:5px; background:#1d2738; border-radius:2px; }
 QSlider::sub-page:horizontal {
@@ -256,6 +272,16 @@ class VidCurator(QMainWindow):
         self._photos = []
         self._photo_image = None
         self._photo_size = None
+        self.notes = {}
+        self._note_path = None
+        self._note_dirty = False
+        self._note_warned = False
+        self._note_timer = QTimer(self)
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(500)
+        self._note_timer.timeout.connect(self._flush_note)
+        self._edit_geometry = None
+        self._edit_was_maximized = False
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -272,6 +298,15 @@ class VidCurator(QMainWindow):
         self.stage = QStackedWidget()
         self.stage.addWidget(self.video)
         self.stage.addWidget(self.photo)
+        self.note_edit = QPlainTextEdit()
+        self.note_edit.setObjectName("noteEdit")
+        self.note_edit.setPlaceholderText("Add a note for this item…")
+        self.note_edit.setFixedHeight(64)
+        self.note_edit.setTabChangesFocus(True)
+        self.note_edit.setEnabled(False)
+        self.note_edit.textChanged.connect(self._note_changed)
+        for target in (self.note_edit, self.note_edit.viewport()):
+            target.installEventFilter(self)
 
         self.open_btn = QPushButton("Open Folder")
         self.folder_label = ElidedLabel("No folder selected")
@@ -292,6 +327,9 @@ class VidCurator(QMainWindow):
         self.badge = QLabel("")
         self.badge.setTextFormat(Qt.PlainText)
         self.finish_btn = QPushButton("Finish")
+        self.edit_btn = QPushButton("Edit")
+        self.edit_btn.setCheckable(True)
+        self.edit_btn.setEnabled(False)
         self.recursive_cb = QCheckBox("Subfolders")
         self.buckets_btn = QPushButton("Buckets")
         self.export_btn = QPushButton("Export")
@@ -312,8 +350,8 @@ class VidCurator(QMainWindow):
 
         for b in (
             self.open_btn, self.help_btn, self.prev_btn, self.back_btn, self.play_btn,
-            self.fwd_btn, self.next_btn, self.finish_btn, self.buckets_btn, self.export_btn,
-            self.recursive_cb, self.mode_combo,
+            self.fwd_btn, self.next_btn, self.finish_btn, self.edit_btn, self.buckets_btn,
+            self.export_btn, self.recursive_cb, self.mode_combo,
         ):
             b.setFocusPolicy(Qt.NoFocus)
         self.slider.setFocusPolicy(Qt.NoFocus)
@@ -322,6 +360,7 @@ class VidCurator(QMainWindow):
         self.play_btn.setObjectName("playBtn")
         self.finish_btn.setObjectName("finishBtn")
         self.open_btn.setObjectName("openBtn")
+        self.edit_btn.setObjectName("editBtn")
         self.help_btn.setObjectName("helpBtn")
         self.file_label.setObjectName("fileLabel")
         self.details_label.setObjectName("details")
@@ -357,6 +396,7 @@ class VidCurator(QMainWindow):
         self.next_btn.setToolTip("Next item (D)")
         self.recursive_cb.setToolTip("Also scan subfolders")
         self.mode_combo.setToolTip("Choose videos, photos, or both")
+        self.edit_btn.setToolTip("Toggle the vertical edit layout")
         self.buckets_btn.setToolTip("Edit bucket names and folders")
         self.export_btn.setToolTip("Export decisions as CSV")
         self.buckets_btn.setEnabled(False)
@@ -388,6 +428,7 @@ class VidCurator(QMainWindow):
         top.addWidget(self.folder_label, 1)
         top.addWidget(self.counts)
         top.addWidget(self.counter)
+        top.addWidget(self.edit_btn)
         top.addWidget(self.buckets_btn)
         top.addWidget(self.export_btn)
         top.addWidget(self.help_btn)
@@ -403,7 +444,9 @@ class VidCurator(QMainWindow):
         title_col.addWidget(self.eyebrow)
         title_col.addWidget(self.file_label)
         title_col.addWidget(self.details_label)
-        stage_header = QHBoxLayout()
+        self.stage_header_widget = QWidget()
+        stage_header = QHBoxLayout(self.stage_header_widget)
+        stage_header.setContentsMargins(0, 0, 0, 0)
         stage_header.setSpacing(16)
         stage_header.addLayout(title_col, 1)
         stage_header.addWidget(self.mode_label)
@@ -415,6 +458,17 @@ class VidCurator(QMainWindow):
         video_layout = QVBoxLayout(video_card)
         video_layout.setContentsMargins(1, 1, 1, 1)
         video_layout.addWidget(self.stage)
+
+        note_card = QFrame()
+        note_card.setObjectName("noteBar")
+        note_layout = QHBoxLayout(note_card)
+        note_layout.setContentsMargins(12, 6, 12, 6)
+        note_layout.setSpacing(10)
+        note_label = QLabel("NOTE")
+        note_label.setObjectName("noteLabel")
+        note_label.setAlignment(Qt.AlignTop)
+        note_layout.addWidget(note_label)
+        note_layout.addWidget(self.note_edit, 1)
 
         seek = QHBoxLayout()
         seek.setSpacing(14)
@@ -450,16 +504,37 @@ class VidCurator(QMainWindow):
         bottom.addWidget(self.hint_label, 1)
         bottom.addWidget(self.footer_note)
 
+        self.preview_panel = QWidget()
+        self.preview_layout = QVBoxLayout(self.preview_panel)
+        self.preview_layout.setContentsMargins(0, 0, 0, 0)
+        self.preview_layout.setSpacing(12)
+        self.preview_layout.addWidget(self.stage_header_widget)
+        self.preview_layout.addWidget(video_card, 1)
+
+        self.controls_panel = QWidget()
+        self.controls_layout = QVBoxLayout(self.controls_panel)
+        self.controls_layout.setContentsMargins(0, 0, 0, 0)
+        self.controls_layout.setSpacing(12)
+        self.controls_layout.addWidget(note_card)
+        self.controls_layout.addLayout(seek)
+        self.controls_layout.addWidget(transport_card)
+        self.controls_layout.addWidget(decision_card)
+        self.controls_layout.addStretch(1)
+
+        self.body_splitter = QSplitter(Qt.Vertical)
+        self.body_splitter.setChildrenCollapsible(False)
+        self.body_splitter.setHandleWidth(8)
+        self.body_splitter.addWidget(self.preview_panel)
+        self.body_splitter.addWidget(self.controls_panel)
+        self.body_splitter.setStretchFactor(0, 1)
+        self.body_splitter.setStretchFactor(1, 0)
+
         layout = QVBoxLayout()
         layout.setContentsMargins(22, 18, 22, 16)
         layout.setSpacing(12)
         layout.addWidget(header)
         layout.addWidget(self.warning_bar)
-        layout.addLayout(stage_header)
-        layout.addWidget(video_card, 1)
-        layout.addLayout(seek)
-        layout.addWidget(transport_card)
-        layout.addWidget(decision_card)
+        layout.addWidget(self.body_splitter, 1)
         layout.addLayout(bottom)
 
         central = BackgroundWidget(BACKGROUND)
@@ -488,6 +563,7 @@ class VidCurator(QMainWindow):
         self.export_btn.clicked.connect(self.export_csv)
         self.recursive_cb.toggled.connect(self.toggle_recursive)
         self.mode_combo.currentIndexChanged.connect(self._change_mode)
+        self.edit_btn.toggled.connect(self._set_edit_mode)
 
         self.slider.sliderPressed.connect(self._drag_start)
         self.slider.sliderReleased.connect(self._drag_end)
@@ -511,6 +587,7 @@ class VidCurator(QMainWindow):
             ("Ctrl+Up", lambda: self.volume.setValue(min(100, self.volume.value() + 5))),
             ("Ctrl+Down", lambda: self.volume.setValue(max(0, self.volume.value() - 5))),
             ("Ctrl+Z", self.undo),
+            ("N", self.focus_note),
             ("F", self.finish),
             ("?", self.show_help),
         ) + tuple((str(i), lambda i=i: self.mark(i)) for i in range(1, 10)):
@@ -542,7 +619,92 @@ class VidCurator(QMainWindow):
         else:
             event.ignore()
 
+    def _set_edit_mode(self, enabled):
+        self.note_edit.clearFocus()
+        if enabled:
+            self._edit_was_maximized = self.isMaximized()
+            self._edit_geometry = self.geometry()
+            self.showMaximized()
+            self.preview_layout.removeWidget(self.stage_header_widget)
+            self.controls_layout.insertWidget(0, self.stage_header_widget)
+            self.body_splitter.setOrientation(Qt.Horizontal)
+            self.body_splitter.setStretchFactor(0, 0)
+            self.body_splitter.setStretchFactor(1, 1)
+            self.preview_panel.setMinimumWidth(160)
+            self.controls_panel.setMinimumWidth(320)
+            self._size_edit_preview()
+            QTimer.singleShot(0, self._size_edit_preview)
+        else:
+            self.controls_layout.removeWidget(self.stage_header_widget)
+            self.preview_layout.insertWidget(0, self.stage_header_widget)
+            self.body_splitter.setOrientation(Qt.Vertical)
+            self.preview_panel.setMinimumWidth(0)
+            self.controls_panel.setMinimumWidth(0)
+            self.body_splitter.setStretchFactor(0, 1)
+            self.body_splitter.setStretchFactor(1, 0)
+            if self._edit_geometry is not None and not self._edit_was_maximized:
+                self.showNormal()
+                self.setGeometry(self._edit_geometry)
+            self._edit_geometry = None
+
+    def _size_edit_preview(self):
+        if not self.edit_btn.isChecked():
+            return
+        width = self.body_splitter.width()
+        if width <= 0:
+            width = self.width()
+        left = max(self.preview_panel.minimumWidth(), width // 4)
+        left = min(left, max(1, width - self.controls_panel.minimumWidth()))
+        self.body_splitter.setSizes([left, max(1, width - left)])
+
+    def eventFilter(self, obj, event):
+        if obj in (self.note_edit, self.note_edit.viewport()):
+            if event.type() == QEvent.FocusOut:
+                self._flush_note()
+            elif event.type() == QEvent.KeyPress:
+                if event.key() == Qt.Key_Escape or (
+                    event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                    and event.modifiers() & Qt.ControlModifier
+                ):
+                    self.note_edit.clearFocus()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def focus_note(self):
+        if self.files:
+            self.note_edit.setFocus()
+
+    def _note_changed(self):
+        if self._note_path is None:
+            return
+        text = self.note_edit.toPlainText()
+        if text.strip():
+            self.notes[self._note_path] = text
+        else:
+            self.notes.pop(self._note_path, None)
+        self._note_dirty = True
+        self._note_timer.start()
+
+    def _flush_note(self):
+        self._note_timer.stop()
+        if not self._note_dirty or self._note_path is None:
+            return
+        try:
+            state.save_note(self._note_path, self.notes.get(self._note_path, ""))
+            self._note_dirty = False
+        except OSError as e:
+            if not self._note_warned:
+                self._note_warned = True
+                QMessageBox.warning(
+                    self, "Could not save note", f"Note stays in memory for this session.\n{e}"
+                )
+
+    def closeEvent(self, event):
+        self._flush_note()
+        super().closeEvent(event)
+
     def open_path(self, folder):
+        self._flush_note()
         folder = Path(folder)
         data = state.load(folder)
         try:
@@ -577,7 +739,13 @@ class VidCurator(QMainWindow):
         self.recursive_cb.setChecked(self.recursive)
         self.recursive_cb.blockSignals(False)
         self._state_warned = False
+        self._note_warned = False
         self.marks = {folder / rel: bid for rel, bid in data["marks"].items()}
+        self.notes = {}
+        for path in videos + photos:
+            note = state.load_note(path)
+            if note:
+                self.notes[path] = note
         self.mode = mode
         self._videos, self._photos = videos, photos
         self.files = self._files_for_mode()
@@ -716,7 +884,18 @@ class VidCurator(QMainWindow):
             QMessageBox.critical(self, "Folder error", f"Could not read the folder:\n{e}")
 
     def load(self, autoplay=True):
+        self._flush_note()
+        if self.note_edit.hasFocus():
+            self.note_edit.clearFocus()
+        self.edit_btn.setEnabled(bool(self.files))
+        if not self.files and self.edit_btn.isChecked():
+            self.edit_btn.setChecked(False)
         if not self.files:
+            self._note_path = None
+            self.note_edit.blockSignals(True)
+            self.note_edit.clear()
+            self.note_edit.blockSignals(False)
+            self.note_edit.setEnabled(False)
             self.counter.setText("0 / 0")
             self.file_label.setText(
                 "Nothing to review here. Open another folder or switch mode."
@@ -732,6 +911,11 @@ class VidCurator(QMainWindow):
             return
         self.index = max(0, min(self.index, len(self.files) - 1))
         path = self.files[self.index]
+        self._note_path = path
+        self.note_edit.blockSignals(True)
+        self.note_edit.setPlainText(self.notes.get(path, ""))
+        self.note_edit.blockSignals(False)
+        self.note_edit.setEnabled(True)
         is_video = curator.kind(path) == "video"
         self.hint_label.setText(HINT if is_video else PHOTO_HINT)
         self.counter.setText(f"{self.index + 1} / {len(self.files)}")
@@ -965,6 +1149,7 @@ class VidCurator(QMainWindow):
     def finish(self):
         if not self.files or self.folder is None:
             return
+        self._flush_note()
         by_id = {b["id"]: b for b in self.buckets}
         jobs = [
             (p, self._dest_dir(p, by_id[bid]))
@@ -987,9 +1172,16 @@ class VidCurator(QMainWindow):
                 wait(700)  # shortcut: ffmpeg releases the last file handle late, one retry is enough
                 retry, errors = self._move_jobs([(p, d) for p, d, _ in errors])
                 moved += retry
+            note_errors = []
+            for src, target in moved:
+                try:
+                    state.move_note(src, target)
+                except OSError as e:
+                    note_errors.append((src, str(e)))
             for src, _ in jobs:
                 if not src.exists():
                     self.marks.pop(src, None)
+                    self.notes.pop(src, None)
             self.undo_stack = []
             self._save_state()
             self._rescan()
@@ -1004,6 +1196,10 @@ class VidCurator(QMainWindow):
             )
             if len(errors) > 10:
                 summary += f"\n... and {len(errors) - 10} more"
+        if note_errors:
+            summary += "\n\nNote sidecars that could not be moved:\n" + "\n".join(
+                f"{Path(p).name}: {msg}" for p, msg in note_errors[:10]
+            )
         QMessageBox.information(self, "Finished", summary)
 
     def _build_bucket_buttons(self):
@@ -1144,6 +1340,7 @@ class VidCurator(QMainWindow):
                     bucket["label"] if bucket else "",
                     str(dest),
                     stamp,
+                    self.notes.get(path, ""),
                 )
             )
         target, _ = QFileDialog.getSaveFileName(

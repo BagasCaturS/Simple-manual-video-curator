@@ -3,6 +3,7 @@ import os
 from pathlib import Path, PurePosixPath
 
 SIDECAR = ".vidcurator.json"
+NOTE_SUFFIX = ".vidcurator-note.json"
 DEFAULT_BUCKETS = [
     {"id": "accepted", "label": "Accepted", "folder": "accepted"},
     {"id": "declined", "label": "Declined", "folder": "declined"},
@@ -81,3 +82,36 @@ def save(folder, data):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps({"version": 1, **data}, indent=1, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def note_path(path):
+    return Path(str(path) + NOTE_SUFFIX)
+
+
+def load_note(path):
+    try:
+        raw = json.loads(note_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        return ""
+    note = raw.get("note")
+    return note if isinstance(note, str) else ""
+
+
+def save_note(path, text):
+    target = note_path(path)
+    if not text.strip():
+        target.unlink(missing_ok=True)
+        return
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(
+        json.dumps({"version": 1, "note": text}, ensure_ascii=False), encoding="utf-8"
+    )
+    os.replace(tmp, target)
+
+
+def move_note(src, dst):
+    source = note_path(src)
+    if source.exists():
+        os.replace(source, note_path(dst))

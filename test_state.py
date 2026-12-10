@@ -78,6 +78,25 @@ class StateTest(unittest.TestCase):
         self.assertEqual(data["marks"], {})
         self.assertEqual(data["ignored"], [])
 
+    def test_note_roundtrip_clear_and_move(self):
+        src = self.root / "clip.mp4"
+        dst = self.root / "accepted" / "clip (1).mp4"
+        dst.parent.mkdir()
+        state.save_note(src, "line one\nline two")
+        self.assertEqual(state.load_note(src), "line one\nline two")
+
+        state.move_note(src, dst)
+        self.assertFalse(state.note_path(src).exists())
+        self.assertEqual(state.load_note(dst), "line one\nline two")
+
+        state.save_note(dst, "   ")
+        self.assertFalse(state.note_path(dst).exists())
+
+    def test_bad_note_returns_empty(self):
+        path = self.root / "clip.mp4"
+        state.note_path(path).write_text("{bad", encoding="utf-8")
+        self.assertEqual(state.load_note(path), "")
+
     def test_mark_paths_cannot_escape_folder(self):
         state.save(
             self.root,

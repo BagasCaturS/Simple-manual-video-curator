@@ -66,7 +66,7 @@ def move_planned(plans):
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(target))
-            moved.append(target)
+            moved.append((src, target))
         except OSError as e:
             errors.append((src, str(e)))
     return moved, errors
@@ -75,5 +75,5 @@ def move_planned(plans):
 def export_csv(path, rows):
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["path", "bucket", "destination", "modified"])
+        writer.writerow(["path", "bucket", "destination", "modified", "note"])
         writer.writerows(rows)

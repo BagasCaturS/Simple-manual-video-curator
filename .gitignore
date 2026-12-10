@@ -3,3 +3,5 @@ __pycache__/
 *.py[cod]
 .opencode/
 assets/background.jpg
+build/
+dist/
